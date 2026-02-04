@@ -5,6 +5,9 @@ import base64
 import time
 import os
 import uuid
+import gzip
+import io
+from urllib.parse import urlparse, parse_qs
 from typing import List, Dict, Any, Optional
 from loguru import logger
 
@@ -417,22 +420,73 @@ class UniAudioDemoTab:
                     if not audio_url:
                         raise ValueError("任务完成但未返回音频 URL")
 
-                    # 下载音频
+                    # 下载音频 (通过 FaaS Proxy 曲线救国，解决 OSS 403 问题)
                     try:
-                        logger.info(f"Downloading audio from: {audio_url}")
-                        audio_resp = requests.get(audio_url)
+                        parsed_url = urlparse(audio_url)
+                        query_params = parse_qs(parsed_url.query)
+                        
+                        # 提取 OSS 签名参数
+                        proxy_args = {
+                            "filename": os.path.basename(parsed_url.path), 
+                            "oss_access_key_id": query_params.get("OSSAccessKeyId", [None])[0],
+                            "expires": query_params.get("Expires", [None])[0],
+                            "signature": query_params.get("Signature", [None])[0]
+                        }
+                        
+                        logger.info(f"Downloading audio via Proxy: {proxy_args['filename']}")
+                        
+                        proxy_payload = {
+                            "api_key": self.api_key,
+                            "api_project": self.api_project,
+                            "call_name": "get_audio",
+                            "call_token": str(uuid.uuid4()),
+                            "call_args": proxy_args
+                        }
+                        
+                        # 发起代理下载请求 (POST)
+                        audio_resp = requests.post(url=self.webgw_url, json=proxy_payload, headers=headers, timeout=60)
                         audio_resp.raise_for_status()
+                        
+                        res_json = audio_resp.json()
+                        if not res_json.get('success'):
+                            raise RuntimeError(f"Proxy download error: {res_json.get('errorMessage', 'Unknown error')}")
+
+                        # 解析 Gzip+Base64 响应
+                        result_obj = res_json.get('resultObj', {})
+                        # result 可能是 JSON 对象也可能是字符串
+                        inner_result = result_obj.get('result')
+                        if isinstance(inner_result, str):
+                            try:
+                                inner_result = json.loads(inner_result)
+                            except json.JSONDecodeError:
+                                pass # 应该不会发生，除非格式错乱
+
+                        if not isinstance(inner_result, dict) or 'gzippedRaw' not in inner_result:
+                            raise ValueError("Invalid proxy response: missing 'gzippedRaw' field")
+                        
+                        gzipped_b64 = inner_result['gzippedRaw']
+                        compressed_data = base64.b64decode(gzipped_b64)
+                        
+                        # 解压 Gzip
+                        try:
+                            with gzip.GzipFile(fileobj=io.BytesIO(compressed_data)) as f_gz:
+                                content = f_gz.read()
+                        except OSError as e:
+                            # 兼容性尝试：如果不是 Gzip 格式（虽然服务端强制压缩了），尝试直接使用
+                            logger.warning(f"Gzip decompression failed, trying raw: {e}")
+                            content = compressed_data
 
                         os.makedirs("temp_audio", exist_ok=True)
                         self._cleanup_temp_files("temp_audio") # 清理旧文件
                         
                         audio_file = os.path.join("temp_audio", f"{task_id}.wav")
                         with open(audio_file, "wb") as f_out:
-                            f_out.write(audio_resp.content)
+                            f_out.write(content)
 
                         yield (gr.update(value="✅ 成功！"), gr.update(interactive=True), gr.update(value=audio_file))
                         return
                     except Exception as e:
+                        logger.error(f"Audio download via proxy failed: {e}")
                         raise RuntimeError(f"音频下载失败: {e}")
 
                 elif status == "failed":
