@@ -12,6 +12,7 @@ import uuid
 import time
 import random
 from pydub import AudioSegment
+from tab_uniaudio_demo import UniAudioDemoTab
 
 # 加载 .secret 文件中的环境变量
 load_dotenv(dotenv_path='.secret')
@@ -23,13 +24,7 @@ blank_rate, blank_audio_data = wavfile.read('./audio/blank.wav')
 class SpeechService:
     def __init__(self):
         # API Configuration
-        self.use_intranet_api = os.environ.get("USE_INTRANET_API", "true").lower() == 'true'
-
-        # Intranet APIs
-        self.NON_EDIT_API_URL = os.environ.get("NON_EDIT_MODEL_URL", "http://your_non_edit_model_api_endpoint")
-        self.NON_EDIT_API_KEY = os.environ.get("NON_EDIT_MODEL_API_KEY", "your_non_edit_model_api_key_default")
-        self.EDIT_API_URL = os.environ.get("EDIT_MODEL_URL", "http://your_edit_model_api_endpoint")
-        self.EDIT_API_KEY = os.environ.get("EDIT_API_KEY", "your_edit_model_api_key_default")
+        self.use_intranet_api = os.environ.get("USE_INTRANET_API", "false").lower() == 'true'
 
         # WebGW Internet API
         self.WEB_GW_API_URL = os.environ.get("WEB_GW_API_URL")
@@ -45,7 +40,7 @@ class SpeechService:
             logger.info(f"WebGW API URL: {self.WEB_GW_API_URL}")
             logger.info(f"WebGW APP ID: {self.WEB_GW_APP_ID}")
 
-    def _call_webgw_api(self, call_name: str, call_args: dict) -> dict:
+    def _call_webgw_api(self, call_name: str, call_args: dict, api_project: str = "251220-ming-uniaudio") -> dict:
         """
         Calls the central WebGW proxy API and transforms the response to match the intranet format.
         """
@@ -57,7 +52,7 @@ class SpeechService:
         api_url = self.WEB_GW_API_URL
         request_body = {
             "api_key": self.WEB_GW_API_KEY,
-            "api_project": "251220-ming-uniaudio",
+            "api_project": api_project,
             "call_name": call_name,
             "call_token": "token", # Placeholder
             "call_args": call_args
@@ -76,7 +71,8 @@ class SpeechService:
                         f"---- DUMP_REQS (WebGW): Start Request ----\n"
                         f"URL         : {api_url}\n"
                         f"Headers     : {json.dumps(headers, indent=2)}\n"
-                        f"Payload     : {payload_str}\n"
+                        # payload_str may be large, consider truncating if necessary (4KB)
+                        f"Payload     : {payload_str[:4096]}{'... [truncated]' if len(payload_str) > 4096 else ''}\n"
                         f"---- DUMP_REQS (WebGW): End Request ----"
                     )
                     logger.info(log_message)
@@ -87,7 +83,13 @@ class SpeechService:
             response.raise_for_status()
 
             response_data = response.json()
-            logger.info(f"WebGW API response data: {response_data}")
+
+            # response_data may be large, consider truncating if necessary (4KB)
+            logger.info(f"WebGW API response data: {json.dumps(response_data, indent=2)[:4096]}{'... [truncated]' if len(json.dumps(response_data)) > 4096 else ''}")
+
+            # response headers
+            resp_headers = response.headers
+            logger.info(f"WebGW API response headers: {resp_headers}")
 
             # Transform the WebGW response to mimic the intranet response structure.
             if response_data.get("success"):
@@ -145,372 +147,29 @@ class SpeechService:
             logger.info(f"Detected uploaded file: {audio_path}. Skipping preprocessing as per user instruction.")
             return audio_path
 
-    def _call_api_asr(self, payload: dict) -> dict:
-        """
-        Calls the ASR API endpoint.
-        Returns the 'data' payload on success, or a dictionary with an 'error' key on failure.
-        """
-        api_url = self.NON_EDIT_API_URL
-        api_key = self.NON_EDIT_API_KEY
-        task_name = payload.get("task_name")
-
-        headers = {
-            "Content-Type": "application/json",
-            "MPS-app-name": "gradio-demo",
-            "MPS-http-version": "1.0",
-            "MPS-app-token": api_key,
-            "MPS-trace-id": f"gradio-trace-{os.getpid()}-{task_name}-{uuid.uuid4()}",
-        }
-        logger.info(f"Using API URL: {api_url} with headers: {repr(headers)}")
-
-        inner_query_str = json.dumps(payload, ensure_ascii=False)
-        request_body = {
-            "features": {},
-            "tensorFeatures": {
-                "query": { "shapes": [1], "stringValues": [inner_query_str] }
-            }
-        }
-
-        try:
-            if self.dump_reqs:
-                try:
-                    payload_str = json.dumps(request_body, indent=2, ensure_ascii=False)
-                    log_message = (
-                        f"---- DUMP_REQS: Start Request ----\n"
-                        f"Task        : {task_name}\n"
-                        f"URL         : {api_url}\n"
-                        f"Headers     : {json.dumps(headers, indent=2)}\n"
-                        f"Payload     : {payload_str}\n"
-                        f"---- DUMP_REQS: End Request ----"
-                    )
-                    logger.info(log_message)
-                except Exception as e:
-                    logger.warning(f"DUMP_REQS: Failed to serialize request data for logging: {e}")
-            response = requests.post(api_url, headers=headers, json=request_body)
-            response.raise_for_status()
-
-            response_data = response.json()
-            logger.info(f"API response data: {response_data}")
-
-            if response_data.get("success"):
-                result_map = response_data.get("resultMap", {})
-                result_content_str = result_map.get("result")
-
-
-
-                if result_content_str:
-                    if isinstance(result_content_str, str):
-                        inner_json_response = json.loads(result_content_str)
-                    else:
-                        inner_json_response = result_content_str
-
-                    if inner_json_response.get("success") == "True":
-                         return inner_json_response.get("data", {})
-                    else:
-                        error_message = f"Inner API call not successful: {inner_json_response.get('errMsg', 'Unknown error')}"
-                        logger.error(error_message)
-                        return {"error": error_message}
-                else:
-                    logger.error(f"API response missing 'result' in 'resultMap': {response_data}")
-                    return {"error": "Missing 'result' in API response"}
-            else:
-                error_msg = response_data.get('errorMessage', 'Unknown API error')
-                logger.error(f"API call failed: {error_msg}")
-                return {"error": f"API call failed: {error_msg}"}
-
-        except requests.exceptions.RequestException as e:
-            logger.error(f"API request failed: {e}")
-            return {"error": f"API request failed: {e}"}
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to decode API response JSON: {e}, Response content: {response.text}")
-            return {"error": f"Failed to decode API response JSON: {e}"}
-
     def _submit_tts_task(self, payload: dict) -> dict:
         """
         Submits the TTS task to the async endpoint.
         Returns the initial response which should contain the task_id.
         """
-        if not self.use_intranet_api:
-            return self._call_webgw_api(call_name='call-non-edit-model', call_args=payload)
-
-        # Original Intranet Logic
-        api_url = self.NON_EDIT_API_URL
-        api_key = self.NON_EDIT_API_KEY
-        task_name = payload.get("task_name")
-
-        headers = {
-            "Content-Type": "application/json",
-            "MPS-app-name": "gradio-demo-submit",
-            "MPS-http-version": "1.0",
-            "MPS-app-token": api_key,
-            "MPS-trace-id": f"gradio-trace-{os.getpid()}-{task_name}-{uuid.uuid4()}",
-        }
-        logger.info(f"Submitting TTS task to API URL: {api_url}")
-
-        inner_query_str = json.dumps(payload, ensure_ascii=False)
-        request_body = {
-            "features": {},
-            "tensorFeatures": { "query": { "shapes": [1], "stringValues": [inner_query_str] } }
-        }
-
-        try:
-            if self.dump_reqs:
-                try:
-                    payload_str = json.dumps(request_body, indent=2, ensure_ascii=False)
-                    log_message = (
-                        f"---- DUMP_REQS: Start Request ----\n"
-                        f"Task        : {task_name}\n"
-                        f"URL         : {api_url}\n"
-                        f"Headers     : {json.dumps(headers, indent=2)}\n"
-                        f"Payload     : {payload_str}\n"
-                        f"---- DUMP_REQS: End Request ----"
-                    )
-                    logger.info(log_message)
-                except Exception as e:
-                    logger.warning(f"DUMP_REQS: Failed to serialize request data for logging: {e}")
-            logger.warning(f"Request body for NON_EDIT submission : {headers}")
-            response = requests.post(api_url, headers=headers, json=request_body)
-            response.raise_for_status()
-            response_data = response.json()
-            logger.info(f"API submission response: {response_data}")
-            return response_data
-        except Exception as e:
-            logger.error(f"API task submission failed: {e}")
-            return {"success": False, "errorMessage": f"API task submission failed: {e}"}
+        return self._call_webgw_api(call_name='call-non-edit-model', call_args=payload)
 
     def _poll_tts_result(self, task_id: str) -> dict:
         """Polls the TTS task result."""
         payload = {"task_id": task_id}
-
-        if not self.use_intranet_api:
-            # Note: The original _poll_tts_result has a specific task_name in trace-id,
-            # but WebGW call doesn't construct headers that way. This is a simplification.
-            return self._call_webgw_api(call_name='call-non-edit-model', call_args=payload)
-
-        # Original Intranet Logic
-        api_url = self.NON_EDIT_API_URL
-        api_key = self.NON_EDIT_API_KEY
-
-        headers = {
-            "Content-Type": "application/json",
-            "MPS-app-name": "gradio-demo-poll",
-            "MPS-http-version": "1.0",
-            "MPS-app-token": api_key,
-            "MPS-trace-id": f"gradio-trace-{os.getpid()}-tts-poll-{uuid.uuid4()}",
-        }
-
-        inner_query_str = json.dumps(payload, ensure_ascii=False)
-        request_body = {
-            "features": {},
-            "tensorFeatures": { "query": { "shapes": [1], "stringValues": [inner_query_str] } }
-        }
-
-        try:
-            if self.dump_reqs:
-                try:
-                    # The task_name is not available here, so we'll just use a generic one.
-                    payload_str = json.dumps(request_body, indent=2, ensure_ascii=False)
-                    log_message = (
-                        f"---- DUMP_REQS: Start Request ----\n"
-                        f"Task        : tts-poll\n"
-                        f"URL         : {api_url}\n"
-                        f"Headers     : {json.dumps(headers, indent=2)}\n"
-                        f"Payload     : {payload_str}\n"
-                        f"---- DUMP_REQS: End Request ----"
-                    )
-                    logger.info(log_message)
-                except Exception as e:
-                    logger.warning(f"DUMP_REQS: Failed to serialize request data for logging: {e}")
-            response = requests.post(api_url, headers=headers, json=request_body)
-            response.raise_for_status()
-            response_data = response.json()
-            logger.info(f"API polling response for task {task_id}: {response_data}")
-            return response_data
-        except Exception as e:
-            logger.error(f"API polling failed for task {task_id}: {e}")
-            return {"success": False, "errorMessage": f"API polling failed: {e}"}
+        return self._call_webgw_api(call_name='call-non-edit-model', call_args=payload)
 
     def _submit_edit_task(self, payload: dict) -> dict:
         """
         Submits the Edit task to the async endpoint.
         Returns the initial response which should contain the task_id.
         """
-        if not self.use_intranet_api:
-            return self._call_webgw_api(call_name='call-edit-model', call_args=payload)
-
-        # Original Intranet Logic
-        api_url = self.EDIT_API_URL
-        api_key = self.EDIT_API_KEY
-        task_name = payload.get("task_name")
-
-        headers = {
-            "Content-Type": "application/json",
-            "MPS-app-name": "gradio-demo-submit",
-            "MPS-http-version": "1.0",
-            "MPS-app-token": api_key,
-            "MPS-trace-id": f"gradio-trace-{os.getpid()}-{task_name}-{uuid.uuid4()}",
-        }
-        logger.info(f"Submitting Edit task to API URL: {api_url}")
-
-        inner_query_str = json.dumps(payload, ensure_ascii=False)
-        request_body = {
-            "features": {},
-            "tensorFeatures": { "query": { "shapes": [1], "stringValues": [inner_query_str] } }
-        }
-
-        try:
-            if self.dump_reqs:
-                try:
-                    payload_str = json.dumps(request_body, indent=2, ensure_ascii=False)
-                    log_message = (
-                        f"---- DUMP_REQS: Start Request ----\n"
-                        f"Task        : {task_name}\n"
-                        f"URL         : {api_url}\n"
-                        f"Headers     : {json.dumps(headers, indent=2)}\n"
-                        f"Payload     : {payload_str}\n"
-                        f"---- DUMP_REQS: End Request ----"
-                    )
-                    logger.info(log_message)
-                except Exception as e:
-                    logger.warning(f"DUMP_REQS: Failed to serialize request data for logging: {e}")
-            response = requests.post(api_url, headers=headers, json=request_body)
-            response.raise_for_status()
-            response_data = response.json()
-            logger.info(f"API submission response: {response_data}")
-            return response_data
-        except Exception as e:
-            logger.error(f"API task submission failed: {e}")
-            return {"success": False, "errorMessage": f"API task submission failed: {e}"}
+        return self._call_webgw_api(call_name='call-edit-model', call_args=payload)
 
     def _poll_edit_result(self, task_id: str) -> dict:
         """Polls the Edit task result."""
         payload = {"task_id": task_id}
-
-        if not self.use_intranet_api:
-            return self._call_webgw_api(call_name='call-edit-model', call_args=payload)
-
-        # Original Intranet Logic
-        api_url = self.EDIT_API_URL
-        api_key = self.EDIT_API_KEY
-
-        headers = {
-            "Content-Type": "application/json",
-            "MPS-app-name": "gradio-demo-poll",
-            "MPS-http-version": "1.0",
-            "MPS-app-token": api_key,
-            "MPS-trace-id": f"gradio-trace-{os.getpid()}-edit-poll-{uuid.uuid4()}",
-        }
-
-        inner_query_str = json.dumps(payload, ensure_ascii=False)
-        request_body = {
-            "features": {},
-            "tensorFeatures": { "query": { "shapes": [1], "stringValues": [inner_query_str] } }
-        }
-
-        try:
-            if self.dump_reqs:
-                try:
-                    # The task_name is not available here, so we'll just use a generic one.
-                    payload_str = json.dumps(request_body, indent=2, ensure_ascii=False)
-                    log_message = (
-                        f"---- DUMP_REQS: Start Request ----\n"
-                        f"Task        : edit-poll\n"
-                        f"URL         : {api_url}\n"
-                        f"Headers     : {json.dumps(headers, indent=2)}\n"
-                        f"Payload     : {payload_str}\n"
-                        f"---- DUMP_REQS: End Request ----"
-                    )
-                    logger.info(log_message)
-                except Exception as e:
-                    logger.warning(f"DUMP_REQS: Failed to serialize request data for logging: {e}")
-            response = requests.post(api_url, headers=headers, json=request_body)
-            response.raise_for_status()
-            response_data = response.json()
-            logger.info(f"API polling response for task {task_id}: {response_data}")
-            return response_data
-        except Exception as e:
-            logger.error(f"API polling failed for task {task_id}: {e}")
-            return {"success": False, "errorMessage": f"API polling failed: {e}"}
-
-    def _call_api_edit(self, payload: dict) -> dict:
-        """
-        Calls the Edit API endpoint.
-        Returns the 'data' payload on success, or a dictionary with an 'error' key on failure.
-        """
-        api_url = self.EDIT_API_URL # Use the specific EDIT API URL
-        api_key = self.EDIT_API_KEY # Use the specific EDIT API KEY
-        task_name = payload.get("task_name")
-
-        headers = {
-            "Content-Type": "application/json",
-            "MPS-app-name": "gradio-demo",
-            "MPS-http-version": "1.0",
-            "MPS-app-token": api_key,
-            "MPS-trace-id": f"gradio-trace-{os.getpid()}-{task_name}-{uuid.uuid4()}",
-        }
-        logger.info(f"Using API URL: {api_url} with headers: {repr(headers)}")
-
-        inner_query_str = json.dumps(payload, ensure_ascii=False)
-        request_body = {
-            "features": {},
-            "tensorFeatures": {
-                "query": { "shapes": [1], "stringValues": [inner_query_str] }
-            }
-        }
-
-        try:
-            if self.dump_reqs:
-                try:
-                    payload_str = json.dumps(request_body, indent=2, ensure_ascii=False)
-                    log_message = (
-                        f"---- DUMP_REQS: Start Request ----\n"
-                        f"Task        : {task_name}\n"
-                        f"URL         : {api_url}\n"
-                        f"Headers     : {json.dumps(headers, indent=2)}\n"
-                        f"Payload     : {payload_str}\n"
-                        f"---- DUMP_REQS: End Request ----"
-                    )
-                    logger.info(log_message)
-                except Exception as e:
-                    logger.warning(f"DUMP_REQS: Failed to serialize request data for logging: {e}")
-            response = requests.post(api_url, headers=headers, json=request_body)
-            response.raise_for_status()
-
-            response_data = response.json()
-            logger.info(f"API response data: {response_data}")
-
-            if response_data.get("success"):
-                result_map = response_data.get("resultMap", {})
-                result_content_str = result_map.get("result")
-
-
-
-                if result_content_str:
-                    if isinstance(result_content_str, str):
-                        inner_json_response = json.loads(result_content_str)
-                    else:
-                        inner_json_response = result_content_str
-
-                    if inner_json_response.get("success") == "True":
-                         return inner_json_response.get("data", {})
-                    else:
-                        error_message = f"Inner API call not successful: {inner_json_response.get('errMsg', 'Unknown error')}"
-                        logger.error(error_message)
-                        return {"error": error_message}
-                else:
-                    logger.error(f"API response missing 'result' in 'resultMap': {response_data}")
-                    return {"error": "Missing 'result' in API response"}
-            else:
-                error_msg = response_data.get('errorMessage', 'Unknown API error')
-                logger.error(f"API call failed: {error_msg}")
-                return {"error": f"API call failed: {error_msg}"}
-
-        except requests.exceptions.RequestException as e:
-            logger.error(f"API request failed: {e}")
-            return {"error": f"API request failed: {e}"}
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to decode API response JSON: {e}, Response content: {response.text}")
-            return {"error": f"Failed to decode API response JSON: {e}"}
+        return self._call_webgw_api(call_name='call-edit-model', call_args=payload)
 
     def tts_start_task(self, text: str, prompt_wav_path: str, prompt_text: str) -> str:
         """提交TTS任务并返回task_id"""
@@ -771,11 +430,125 @@ class SpeechService:
             logger.error(f"Error decoding final audio for edit task {task_id}: {e}")
             return "错误", f"解码音频失败: {e}", None
 
+    # Instruct Model Methods ===========================================
+    def submit_instruct_task(self, payload: dict) -> str:
+        """提交可控TTS任务"""
+        # 处理参考音频 (如果存在且是文件路径)
+        prompt_audio = payload.get("prompt_audio")
+        prompt_wav_b64 = None
+
+        if prompt_audio:
+            # 如果已经是 Base64 字符串（虽然 UI 传递的通常是路径），则保留
+            # 否则尝试作为文件路径读取
+            if os.path.isfile(prompt_audio):
+                processed_path = self._preprocess_audio(prompt_audio)
+                if processed_path:
+                    with open(processed_path, "rb") as f:
+                        prompt_wav_b64 = base64.b64encode(f.read()).decode('utf-8')
+                else:
+                    return "错误: 音频文件处理失败"
+            else:
+                 # 假设是 Base64 或无效路径，暂不处理
+                 pass
+
+        # 构造 API 参数
+        call_args = {
+            "text": payload.get("text"),
+            "caption": payload.get("caption"),
+            "seed": payload.get("seed"),
+            "prompt_wav_b64": prompt_wav_b64
+        }
+
+        # 移除 None 值参数 (某些模式下 prompt_wav_b64 可选)
+        call_args = {k: v for k, v in call_args.items() if v is not None}
+
+        response = self._call_webgw_api(
+            call_name="submit_task",
+            call_args=call_args,
+            api_project="260113-ming-uniaudio-instruct"
+        )
+
+        if not response.get("success"):
+            return f"错误: {response.get('errorMessage', '提交失败')}"
+
+        result_content = response.get("resultMap", {}).get("result")
+
+        # 打印日志
+        logger.info(f"Instruct task submission response content: {response}")
+
+        # 解析内部 JSON (Maya 返回的结构)
+        if isinstance(result_content, str):
+            try:
+                result_data = json.loads(result_content)
+            except json.JSONDecodeError:
+                return f"错误: 响应格式无效 - {result_content}"
+        else:
+            result_data = result_content
+
+        # 注意：这里直接返回 data 中的 task_id
+        # Maya 返回格式: { "task_id": "...", "status": "pending" }
+        task_id = result_data.get("task_id")
+        if not task_id:
+             return f"错误: 响应中缺少 task_id - {result_data}"
+
+        logger.info(f"Instruct task started with ID: {task_id}")
+
+        return task_id
+
+    def poll_instruct_task(self, task_id: str) -> (str, tuple or None):
+        """轮询可控TTS任务结果"""
+        response = self._call_webgw_api(
+            call_name="poll_task",
+            call_args={"task_id": task_id},
+            api_project="260113-ming-uniaudio-instruct"
+        )
+
+        if not response.get("success"):
+            return f"错误: {response.get('errorMessage', '轮询请求失败')}", None
+
+        result_content = response.get("resultMap", {}).get("result")
+
+        if isinstance(result_content, str):
+            try:
+                result_data = json.loads(result_content)
+            except json.JSONDecodeError:
+                return f"错误: 响应格式无效", None
+        else:
+            result_data = result_content or {}
+
+        status = result_data.get("status")
+
+        if status == "pending":
+            return "pending", None
+        elif status == "failed":
+            return f"错误: {result_data.get('error_message', '任务执行失败')}", None
+        elif status == "success" or status == "completed":
+            output_audio_b64 = result_data.get("output_audio_b64")
+            if not output_audio_b64:
+                return "错误: 任务成功但未返回音频", None
+            try:
+                decoded_audio = base64.b64decode(output_audio_b64)
+                rate, audio_data = wavfile.read(io.BytesIO(decoded_audio))
+                return "done", (rate, audio_data)
+            except Exception as e:
+                logger.error(f"Failed to decode instruct audio: {e}")
+                return f"错误: 音频解码失败 - {e}", None
+        else:
+             return f"错误: 未知状态 '{status}'", None
+
 
 # Gradio界面构建 =======================================================
 class GradioInterface:
     def __init__(self, speech_service: SpeechService):
         self.service = speech_service
+        
+        # 初始化 UniAudio V4 MOE 演示 Tab
+        self.uniaudio_demo_tab = UniAudioDemoTab(
+            webgw_url=self.service.WEB_GW_API_URL,
+            webgw_api_key=self.service.WEB_GW_API_KEY,
+            webgw_app_id=self.service.WEB_GW_APP_ID
+        )
+        
         self.custom_css = """
             .equal-height-group {
                 height: 100%;
@@ -825,53 +598,58 @@ class GradioInterface:
             with gr.Row(variant="panel", elem_id="header-row"):
                 gr.HTML(f"""<div style="position: relative; width: 100%; display: flex; align-items: center; justify-content: center; padding: 10px 0;"><div style="position: absolute; left: 20px; top: 50%; transform: translateY(-50%);"><img src="{base64_src}" alt="Logo" style="height: 60px;"></div><div style="text-align: center;"><h1 style="margin: 0; font-size: 1.8em;">百灵系列 Ming-UniAudio 语音模型演示</h1><p style="margin: 5px 0 0 0; font-size: 1.1em; color: #555;">提供一站式语音识别、语音编辑和语音合成能力。</p></div></div>""")
 
-            with gr.Row(equal_height=True):
-                with gr.Column(scale=1, min_width="300px"):
-                    with gr.Group(elem_classes="equal-height-group"):
-                        gr.Markdown("### 🎤 语音转写（ASR）\n将您上传的音频文件自动转写为文字。", elem_classes="audio-md")
-                        asr_task_id_state = gr.State(None)
-                        asr_polling_counter = gr.Number(value=0, visible=False)
-                        input_audio = gr.Audio(sources=["upload", "microphone"], type="filepath", label="原始音频", elem_id="input_audio_player")
-                        btn_input = gr.Button("播放音频", elem_id="btn_input_play", variant='secondary')
-                        btn_input.click(fn=self.play_audio, inputs=[], outputs=[], js="""() => { const playBtn = document.querySelector('#input_audio_player [aria-label=\"Play\"]'); if (playBtn) { playBtn.click(); } }""")
-                        transcription_box = gr.Textbox(label="识别结果", interactive=False)
+            with gr.Tabs():
+                with gr.Tab("基础能力 (ASR/Edit/TTS)"):
+                    with gr.Row(equal_height=True):
+                        with gr.Column(scale=1, min_width="300px"):
+                            with gr.Group(elem_classes="equal-height-group"):
+                                gr.Markdown("### 🎤 语音转写（ASR）\n将您上传的音频文件自动转写为文字。", elem_classes="audio-md")
+                                asr_task_id_state = gr.State(None)
+                                asr_polling_counter = gr.Number(value=0, visible=False)
+                                input_audio = gr.Audio(sources=["upload", "microphone"], type="filepath", label="原始音频", elem_id="input_audio_player")
+                                btn_input = gr.Button("播放音频", elem_id="btn_input_play", variant='secondary')
+                                btn_input.click(fn=self.play_audio, inputs=[], outputs=[], js="""() => { const playBtn = document.querySelector('#input_audio_player [aria-label=\"Play\"]'); if (playBtn) { playBtn.click(); } }""")
+                                transcription_box = gr.Textbox(label="识别结果", interactive=False)
 
-                with gr.Column(scale=1, min_width="300px"):
-                    with gr.Group(elem_classes="equal-height-group"):
-                        gr.Markdown("### ✏️ 智能编辑（Editing）\n通过简单的自然语言指令，对音频和文本进行修改。", elem_classes="audio-md")
-                        edit_task_id_state = gr.State(None)
-                        edit_polling_counter = gr.Number(value=0, visible=False)
-                        continuous_edit = gr.Checkbox(label="启用连续编辑")
-                        instruction_box = gr.Textbox(label="编辑指令", placeholder="例如: '给音频降噪'")
-                        submit_btn = gr.Button("执行编辑", variant="primary")
-                        output_text = gr.Textbox(label="编辑后文本", interactive=False)
-                        output_audio = gr.Audio(label="编辑后音频", autoplay=True, interactive=False, elem_id="output_audio_player")
-                        btn_edit = gr.Button("播放音频", variant='secondary')
-                        btn_edit.click(fn=self.play_audio, inputs=[], outputs=[], js="""() => { const playBtn = document.querySelector('#output_audio_player [aria-label=\"Play\"]'); if (playBtn) { playBtn.click(); } }""")
-                        continuous_btn = gr.Button("连续编辑", visible=False)
+                        with gr.Column(scale=1, min_width="300px"):
+                            with gr.Group(elem_classes="equal-height-group"):
+                                gr.Markdown("### ✏️ 智能编辑（Editing）\n通过简单的自然语言指令，对音频和文本进行修改。", elem_classes="audio-md")
+                                edit_task_id_state = gr.State(None)
+                                edit_polling_counter = gr.Number(value=0, visible=False)
+                                continuous_edit = gr.Checkbox(label="启用连续编辑")
+                                instruction_box = gr.Textbox(label="编辑指令", placeholder="例如: '给音频降噪'")
+                                submit_btn = gr.Button("执行编辑", variant="primary")
+                                output_text = gr.Textbox(label="编辑后文本", interactive=False)
+                                output_audio = gr.Audio(label="编辑后音频", autoplay=True, interactive=False, elem_id="output_audio_player")
+                                btn_edit = gr.Button("播放音频", variant='secondary')
+                                btn_edit.click(fn=self.play_audio, inputs=[], outputs=[], js="""() => { const playBtn = document.querySelector('#output_audio_player [aria-label=\"Play\"]'); if (playBtn) { playBtn.click(); } }""")
+                                continuous_btn = gr.Button("连续编辑", visible=False)
 
-                with gr.Column(scale=1, min_width="300px"):
-                    with gr.Group(elem_classes="equal-height-group"):
-                        gr.Markdown("### 🔊 语音合成（TTS）\n上传参考音频，克隆其音色，将任意文本合成为自然的语音。", elem_classes="audio-md")
-                        prompt_asr_task_id_state = gr.State(None)
-                        prompt_asr_polling_counter = gr.Number(value=0, visible=False)
-                        task_id_state = gr.State(None)
-                        polling_counter = gr.Number(value=0, visible=False)
-                        prompt_audio = gr.Audio(type="filepath", label="参考音频", elem_id="prompt_audio_player")
-                        btn_prompt = gr.Button("播放音频", variant='secondary')
-                        btn_prompt.click(fn=self.play_audio, inputs=[], outputs=[], js="""() => { const playBtn = document.querySelector('#prompt_audio_player [aria-label=\"Play\"]'); if (playBtn) { playBtn.click(); } }""")
-                        prompt_text = gr.Textbox(label="参考文本", interactive=False)
-                        tts_box = gr.Textbox(label="合成文本", placeholder="输入需要合成的文本")
-                        tts_btn = gr.Button("合成语音", variant="primary")
-                        synthesized_audio = gr.Audio(label="合成音频", interactive=False, autoplay=True)
-                        btn_tts = gr.Button("播放音频", variant='secondary')
-                        btn_tts.click(fn=self.play_audio, inputs=[], outputs=[], js="""() => { const playBtn = document.querySelector('#synthesized_audio [aria-label=\"Play\"]'); if (playBtn) { playBtn.click(); } }""")
+                        with gr.Column(scale=1, min_width="300px"):
+                            with gr.Group(elem_classes="equal-height-group"):
+                                gr.Markdown("### 🔊 语音合成（TTS）\n上传参考音频，克隆其音色，将任意文本合成为自然的语音。", elem_classes="audio-md")
+                                prompt_asr_task_id_state = gr.State(None)
+                                prompt_asr_polling_counter = gr.Number(value=0, visible=False)
+                                task_id_state = gr.State(None)
+                                polling_counter = gr.Number(value=0, visible=False)
+                                prompt_audio = gr.Audio(type="filepath", label="参考音频", elem_id="prompt_audio_player")
+                                btn_prompt = gr.Button("播放音频", variant='secondary')
+                                btn_prompt.click(fn=self.play_audio, inputs=[], outputs=[], js="""() => { const playBtn = document.querySelector('#prompt_audio_player [aria-label=\"Play\"]'); if (playBtn) { playBtn.click(); } }""")
+                                prompt_text = gr.Textbox(label="参考文本", interactive=False)
+                                tts_box = gr.Textbox(label="合成文本", placeholder="输入需要合成的文本")
+                                tts_btn = gr.Button("合成语音", variant="primary")
+                                synthesized_audio = gr.Audio(label="合成音频", interactive=False, autoplay=True)
+                                btn_tts = gr.Button("播放音频", variant='secondary')
+                                btn_tts.click(fn=self.play_audio, inputs=[], outputs=[], js="""() => { const playBtn = document.querySelector('#synthesized_audio [aria-label=\"Play\"]'); if (playBtn) { playBtn.click(); } }""")
 
-            with gr.Row():
-                with gr.Column(scale=2, min_width="600px"):
-                    gr.Examples(examples=self._get_examples(), inputs=[input_audio, instruction_box], outputs=[input_audio, instruction_box, transcription_box, output_text, output_audio], fn=self.process_edit_example, label="语音编辑示例", run_on_click=True)
-                with gr.Column(scale=1, min_width="300px"):
-                    gr.Examples(examples=self._get_tts_examples(), inputs=[prompt_audio, tts_box], outputs=[prompt_audio, tts_box], fn=self.fill_tts_example, label="语音合成示例", run_on_click=False)
+                    with gr.Row():
+                        with gr.Column(scale=2, min_width="600px"):
+                            gr.Examples(examples=self._get_examples(), inputs=[input_audio, instruction_box], outputs=[input_audio, instruction_box, transcription_box, output_text, output_audio], fn=self.process_edit_example, label="语音编辑示例", run_on_click=True)
+                        with gr.Column(scale=1, min_width="300px"):
+                            gr.Examples(examples=self._get_tts_examples(), inputs=[prompt_audio, tts_box], outputs=[prompt_audio, tts_box], fn=self.fill_tts_example, label="语音合成示例", run_on_click=False)
+
+                # 引入 UniAudio V4 MOE 综合演示标签页
+                self.uniaudio_demo_tab.create_tab()
 
             # 事件绑定
             input_audio.change(self.asr_start_wrapper, inputs=[input_audio], outputs=[asr_task_id_state, transcription_box, asr_polling_counter])
