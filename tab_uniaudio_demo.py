@@ -70,7 +70,7 @@ DROPDOWN_CHOICES = {
     ),
     "swb_themes": list(set(["生日", "旅行", "运动"])),
     "dialects": list(set(["四川话", "广粤话"])),
-    "emotions": list(set(["中性", "高兴", "惊讶", "愤怒", "悲伤", "厌恶", "恐惧"])),
+    "emotions": list(set(["愤怒", "高兴", "悲伤"])),
     "env_sounds": [],  # 原 Demo 未使用
 }
 
@@ -203,9 +203,15 @@ class MingOmniTTSDemoTab:
                     with gr.Row():
                         with gr.Column(scale=2):
                             i_tts_type = gr.Dropdown(
-                                ["dialect", "emotion", "IP", "style", "basic"],
+                                [
+                                    ("方言 (dialect)", "dialect"),
+                                    ("情感 (emotion)", "emotion"),
+                                    ("IP (IP)", "IP"),
+                                    ("风格 (style)", "style"),
+                                    ("基础 (basic)", "basic")
+                                ],
                                 label="指令类型",
-                                value="dialect",
+                                value="emotion",
                             )
                             i_tts_text = gr.Textbox(label="合成文本", info="输入要合成的语音文本。")
                             i_tts_prompt = gr.Audio(
