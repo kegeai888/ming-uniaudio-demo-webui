@@ -1,15 +1,10 @@
 import base64
-import gzip
-import io
 import json
 import os
 import time
-import uuid
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
 
 import gradio as gr
-import requests
 from loguru import logger
 from pypinyin import Style, pinyin
 
@@ -182,16 +177,11 @@ REFERENCE_AUDIO_WARNING = "**⚠️ 注意：参考音频建议长度约为 3-7 
 
 class MingOmniTTSDemoTab:
     """
-    独立实现了基于 Ming-Omni-TTS V4 MOE (WebGW) 的请求逻辑。
+    基于本地推理服务的 Ming-omni-tts 综合能力页签。
     """
 
-    def __init__(
-        self, webgw_url, webgw_api_key, webgw_app_id, api_project="260203-ming-uniaudio-v4-moe-lite"
-    ):
-        self.webgw_url = webgw_url
-        self.api_key = webgw_api_key
-        self.app_id = webgw_app_id
-        self.api_project = api_project
+    def __init__(self, local_service):
+        self.local_service = local_service
 
     def create_tab(self):
         with gr.TabItem("Ming-omni-tts"):
@@ -554,8 +544,7 @@ class MingOmniTTSDemoTab:
 
     def _submit_and_poll(self, task_type: str, *args):
         """
-        核心的提交和轮询逻辑。
-        独立实现，不依赖外部 SpeechService，适配 UniAudio V4 MOE 接口。
+        核心的提交和轮询逻辑（本地推理版）。
         """
         yield (
             gr.update(value="⏳ 正在准备任务..."),
@@ -567,60 +556,44 @@ class MingOmniTTSDemoTab:
         try:
             if task_type == "TTS":
                 instruct_type, text, prompt_audio, caption_details = args
-                prompt_b64 = self._file_to_b64(prompt_audio)
-
                 if not text:
                     raise ValueError("合成文本不能为空。")
-                if instruct_type not in ["IP", "style"] and not prompt_b64:
+                if instruct_type not in ["IP", "style"] and not prompt_audio:
                     raise ValueError(f"指令类型 '{instruct_type}' 需要上传参考音频。")
 
-                # V4 接口要求 caption 是 JSON 字符串
-                # 构造 caption 对象
-                caption_obj = {"audio_sequence": [caption_details]}
-
                 payload = {
-                    "task_type": "TTS",
-                    "instruct_type": instruct_type,
                     "text": text,
-                    "caption": json.dumps(caption_obj, ensure_ascii=False),  # 序列化
-                    "prompt_wav_b64": prompt_b64,
+                    "prompt_wav_path": prompt_audio,
+                    "details": caption_details,
                 }
             elif task_type == "zero_shot_TTS":
                 text, prompt_audio = args
-                logger.info(
-                    f"[Zero-shot TTS] Preparing task. Text: '{text[:20]}...', Audio: {prompt_audio}"
-                )
-                prompt_b64 = self._file_to_b64(prompt_audio)
-                if not text or not prompt_b64:
-                    logger.error("[Zero-shot TTS] Validation failed: Missing text or prompt audio.")
+                if not text or not prompt_audio:
                     raise ValueError("文本和参考音频不能为空。")
-                payload = {"task_type": "zero_shot_TTS", "text": text, "prompt_wav_b64": prompt_b64}
-                logger.info("[Zero-shot TTS] Payload constructed successfully.")
+                payload = {
+                    "text": text,
+                    "prompt_wav_path": prompt_audio,
+                }
             elif task_type == "podcast":
                 text, prompt_audio_1, prompt_audio_2 = args
-                prompt_b64_1, prompt_b64_2 = self._file_to_b64(prompt_audio_1), self._file_to_b64(
-                    prompt_audio_2
-                )
-                if not text or not prompt_b64_1 or not prompt_b64_2:
+                if not text or not prompt_audio_1 or not prompt_audio_2:
                     raise ValueError("对话脚本和两个参考音频均不能为空。")
                 payload = {
-                    "task_type": "podcast",
                     "text": text,
-                    "prompt_wavs_b64": [prompt_b64_1, prompt_b64_2],
+                    "prompt_wav_paths": [prompt_audio_1, prompt_audio_2],
                 }
             elif task_type == "bgm":
                 genre, mood, instrument, theme, duration = args
                 prompt_text = f"Genre: {genre}. Mood: {mood}. Instrument: {instrument}. Theme: {theme}. Duration: {duration}s."
-                payload = {"task_type": "bgm", "prompt_text": prompt_text}
+                payload = {"text": prompt_text}
             elif task_type == "TTA":
                 (text,) = args
                 if not text:
                     raise ValueError("音效描述不能为空。")
-                payload = {"task_type": "TTA", "text": text}
+                payload = {"text": text}
             elif task_type == "speech_with_bgm":
                 text, prompt_audio, genre, mood, instrument, theme, snr = args
-                prompt_b64 = self._file_to_b64(prompt_audio)
-                if not text or not prompt_b64:
+                if not text or not prompt_audio:
                     raise ValueError("文本和参考音频不能为空。")
                 bgm_data = {
                     "Genre": f"{genre}.",
@@ -631,10 +604,9 @@ class MingOmniTTSDemoTab:
                     "ENV": None,
                 }
                 payload = {
-                    "task_type": "speech_with_bgm",
                     "text": text,
-                    "prompt_wav_b64": prompt_b64,
-                    "caption": json.dumps(bgm_data, ensure_ascii=False),  # 序列化
+                    "prompt_wav_path": prompt_audio,
+                    "bgm": bgm_data,
                 }
             else:
                 raise ValueError(f"未知的任务类型: {task_type}")
@@ -653,60 +625,10 @@ class MingOmniTTSDemoTab:
             gr.update(value=None),
         )
 
-        # --- 发起 WebGW 请求 (Submit) ---
-        call_token = str(uuid.uuid4())
-        logger.info(f"[{task_type}] Submitting task to WebGW. Token: {call_token}")
-
-        request_body = {
-            "api_key": self.api_key,
-            "api_project": self.api_project,
-            "call_name": "submit_task",
-            "call_token": call_token,
-            "call_args": payload,
-        }
-
-        headers = {
-            "Content-Type": "application/json",
-            "x-webgw-appid": self.app_id,
-            "x-webgw-version": "2.0",
-        }
-
         try:
-            logger.info(f"Submitting task to WebGW: {self.webgw_url}")
-            r = requests.post(url=self.webgw_url, json=request_body, headers=headers, timeout=30)
-            r.raise_for_status()
-            res_data = r.json()
-
-            if not res_data.get("success"):
-                raise ConnectionError(f"WebGW 请求失败: {res_data.get('errorMessage', '未知错误')}")
-
-            # 解析内部结果
-            result_obj = res_data.get("resultObj", {})
-            inner_result_str = result_obj.get("result")
-
-            if not inner_result_str:
-                # 可能是直接返回在 resultObj 里，视具体实现而定，但标准 WebGW 通常在 result 字段返回字符串
-                # 这里的解析逻辑需要适配 Chair FaaS 的 AudioProxyController 返回
-                # 回顾 AudioProxyController，它返回 { result: object }
-                # 如果是 AudioProxyController.ts:
-                # return { success: true, resultObj: { ..., result: res } }
-                # 所以 res 就是 payload
-                inner_result = result_obj.get("result")
-                if not inner_result:
-                    raise ValueError("服务返回中未找到 'result' 字段。")
-            else:
-                # 如果 result 是字符串（常见情况），则 parse
-                if isinstance(inner_result_str, str):
-                    inner_result = json.loads(inner_result_str)
-                else:
-                    inner_result = inner_result_str
-
-            # 检查内部业务成功状态 (根据 V4 接口定义)
-            # V4 MOE 接口通常直接返回 task_id
-            task_id = inner_result.get("task_id")
-            if not task_id:
-                raise ValueError(f"未能从响应中获取 task_id: {inner_result}")
-
+            task_id = self.local_service.start_uniaudio_task(task_type, payload)
+            if isinstance(task_id, str) and task_id.startswith("错误"):
+                raise RuntimeError(task_id)
         except Exception as e:
             logger.error(f"Task submission failed: {e}")
             yield (
@@ -716,10 +638,8 @@ class MingOmniTTSDemoTab:
             )
             return
 
-        # --- 轮询逻辑 (Poll) ---
-        max_polls = 60  # 2分钟超时
+        max_polls = 60
         poll_interval = 2
-
         for i in range(max_polls):
             yield (
                 gr.update(value=f"🔄 生成中... ({i*poll_interval}s)"),
@@ -728,133 +648,30 @@ class MingOmniTTSDemoTab:
             )
             time.sleep(poll_interval)
 
-            poll_body = {
-                "api_key": self.api_key,
-                "api_project": self.api_project,
-                "call_name": "poll_task",
-                "call_token": str(uuid.uuid4()),
-                "call_args": {"task_id": task_id},
-            }
-
             try:
-                r = requests.post(url=self.webgw_url, json=poll_body, headers=headers, timeout=30)
-                r.raise_for_status()
-                res_data = r.json()
-
-                if not res_data.get("success"):
-                    logger.warning(f"Poll request failed: {res_data.get('errorMessage')}")
-                    continue  # 轮询失败暂不中断，重试
-
-                result_obj = res_data.get("resultObj", {})
-                inner_result = result_obj.get("result")  # 对象或字符串
-
-                if not inner_result:
+                status, result = self.local_service.check_uniaudio_task(task_id)
+                if status == "pending":
                     continue
+                if status == "done":
+                    audio_file = (result or {}).get("audio_file")
+                    if not audio_file:
+                        raise RuntimeError("任务完成但未返回音频文件")
+                    yield (
+                        gr.update(value="✅ 成功！"),
+                        gr.update(interactive=True),
+                        gr.update(value=audio_file),
+                    )
+                    return
 
-                if isinstance(inner_result, str):
-                    poll_res = json.loads(inner_result)
-                else:
-                    poll_res = inner_result
-
-                # status: pending / completed / failed
-                status = poll_res.get("status")
-                logger.info(f"[{task_type}] Poll status for task {task_id}: {status}")
-
-                if status == "completed" or status == "success":
-                    audio_url = poll_res.get("output_audio_url")
-                    if not audio_url:
-                        raise ValueError("任务完成但未返回音频 URL")
-
-                    # 下载音频 (通过 FaaS Proxy 曲线救国，解决 OSS 403 问题)
-                    try:
-                        parsed_url = urlparse(audio_url)
-                        query_params = parse_qs(parsed_url.query)
-
-                        # 提取 OSS 签名参数
-                        proxy_args = {
-                            "filename": os.path.basename(parsed_url.path),
-                            "oss_access_key_id": query_params.get("OSSAccessKeyId", [None])[0],
-                            "expires": query_params.get("Expires", [None])[0],
-                            "signature": query_params.get("Signature", [None])[0],
-                        }
-
-                        logger.info(f"Downloading audio via Proxy: {proxy_args['filename']}")
-
-                        proxy_payload = {
-                            "api_key": self.api_key,
-                            "api_project": self.api_project,
-                            "call_name": "get_audio",
-                            "call_token": str(uuid.uuid4()),
-                            "call_args": proxy_args,
-                        }
-
-                        # 发起代理下载请求 (POST)
-                        audio_resp = requests.post(
-                            url=self.webgw_url, json=proxy_payload, headers=headers, timeout=60
-                        )
-                        audio_resp.raise_for_status()
-
-                        res_json = audio_resp.json()
-                        if not res_json.get("success"):
-                            raise RuntimeError(
-                                f"Proxy download error: {res_json.get('errorMessage', 'Unknown error')}"
-                            )
-
-                        # 解析 Gzip+Base64 响应
-                        result_obj = res_json.get("resultObj", {})
-                        # result 可能是 JSON 对象也可能是字符串
-                        inner_result = result_obj.get("result")
-                        if isinstance(inner_result, str):
-                            try:
-                                inner_result = json.loads(inner_result)
-                            except json.JSONDecodeError:
-                                pass  # 应该不会发生，除非格式错乱
-
-                        if not isinstance(inner_result, dict) or "gzippedRaw" not in inner_result:
-                            raise ValueError("Invalid proxy response: missing 'gzippedRaw' field")
-
-                        gzipped_b64 = inner_result["gzippedRaw"]
-                        compressed_data = base64.b64decode(gzipped_b64)
-
-                        # 解压 Gzip
-                        try:
-                            with gzip.GzipFile(fileobj=io.BytesIO(compressed_data)) as f_gz:
-                                content = f_gz.read()
-                        except OSError as e:
-                            # 兼容性尝试：如果不是 Gzip 格式（虽然服务端强制压缩了），尝试直接使用
-                            logger.warning(f"Gzip decompression failed, trying raw: {e}")
-                            content = compressed_data
-
-                        os.makedirs("temp_audio", exist_ok=True)
-                        self._cleanup_temp_files("temp_audio")  # 清理旧文件
-
-                        audio_file = os.path.join("temp_audio", f"{task_id}.wav")
-                        with open(audio_file, "wb") as f_out:
-                            f_out.write(content)
-
-                        yield (
-                            gr.update(value="✅ 成功！"),
-                            gr.update(interactive=True),
-                            gr.update(value=audio_file),
-                        )
-                        return
-                    except Exception as e:
-                        logger.error(f"Audio download via proxy failed: {e}")
-                        raise RuntimeError(f"音频下载失败: {e}")
-
-                elif status == "failed":
-                    raise RuntimeError(f"任务执行失败: {poll_res.get('error_message', '未知错误')}")
-
-                # pending 继续循环
-
+                error_msg = result.get("error") if isinstance(result, dict) else status
+                raise RuntimeError(error_msg or "任务执行失败")
             except Exception as e:
                 logger.error(f"Polling error: {e}")
-                # 轮询出错通常不应直接中断，除非严重错误
-                # 这里简单处理，继续
-                pass
+                # 轮询异常时继续尝试，直至超时
+                continue
 
         yield (
-            gr.update(value="⏰ 错误：任务超时。", color="red"),
+            gr.update(value="⏰ 错误：任务超时。"),
             gr.update(interactive=True),
             gr.update(value=None),
         )

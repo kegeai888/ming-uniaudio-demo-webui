@@ -6,17 +6,40 @@ import os
 import random
 import time
 import uuid
+from pathlib import Path
 
 import gradio as gr
 import requests
 from dotenv import load_dotenv
+from local_infer_service import LocalInferService
 from loguru import logger
 from pydub import AudioSegment
 from scipy.io import wavfile
 from tab_uniaudio_demo import MingOmniTTSDemoTab
 
+
+def _patch_gradio_client_bool_schema():
+    """兼容 gradio_client 在 bool schema（additionalProperties: true）上的解析问题。"""
+    try:
+        import gradio_client.utils as client_utils
+
+        original = client_utils._json_schema_to_python_type
+
+        def patched(schema, defs=None):
+            if isinstance(schema, bool):
+                # JSON Schema 允许 additionalProperties: true/false
+                return "dict" if schema else "None"
+            return original(schema, defs)
+
+        if not getattr(client_utils, "_bool_schema_patch_applied", False):
+            client_utils._json_schema_to_python_type = patched
+            client_utils._bool_schema_patch_applied = True
+    except Exception as e:
+        logger.warning(f"Failed to patch gradio_client bool schema parser: {e}")
+
 # 加载 .secret 文件中的环境变量
 load_dotenv(dotenv_path=".secret")
+_patch_gradio_client_bool_schema()
 
 blank_rate, blank_audio_data = wavfile.read("./audio/blank.wav")
 
@@ -24,22 +47,16 @@ blank_rate, blank_audio_data = wavfile.read("./audio/blank.wav")
 # 模型服务类 ===========================================================
 class SpeechService:
     def __init__(self):
-        # API Configuration
-        self.use_intranet_api = os.environ.get("USE_INTRANET_API", "false").lower() == "true"
-
-        # WebGW Internet API
-        self.WEB_GW_API_URL = os.environ.get("WEB_GW_API_URL")
-        self.WEB_GW_API_KEY = os.environ.get("WEB_GW_API_KEY")
-        self.WEB_GW_APP_ID = os.environ.get("WEB_GW_APP_ID")
-
-        # Other configs
         self.dump_reqs = os.environ.get("DUMP_REQS", "false").lower() == "true"
-        self.sample_rate = 16000  # Gradio expects a sample rate for audio output
+        self.sample_rate = 16000
+        worktree_root = Path(__file__).resolve().parent
+        self.local_infer = LocalInferService(models_root=str(worktree_root / "models"), lazy_load=True)
 
-        logger.info(f"SpeechService initialized. Using Intranet API: {self.use_intranet_api}")
-        if not self.use_intranet_api:
-            logger.info(f"WebGW API URL: {self.WEB_GW_API_URL}")
-            logger.info(f"WebGW APP ID: {self.WEB_GW_APP_ID}")
+        ok, msg = self.local_infer.validate_models()
+        if ok:
+            logger.info("SpeechService initialized in local inference mode.")
+        else:
+            logger.warning(f"SpeechService initialized but local models not ready: {msg}")
 
     def _call_webgw_api(
         self, call_name: str, call_args: dict, api_project: str = "251220-ming-uniaudio"
@@ -186,378 +203,54 @@ class SpeechService:
         payload = {"task_id": task_id}
         return self._call_webgw_api(call_name="call-edit-model", call_args=payload)
 
-    def tts_start_task(self, text: str, prompt_wav_path: str, prompt_text: str) -> str:
-        """提交TTS任务并返回task_id"""
-        with open(prompt_wav_path, "rb") as f:
-            prompt_audio_bytes = f.read()
-        prompt_audio_b64 = base64.b64encode(prompt_audio_bytes).decode("utf-8")
-
-        submit_payload = {
-            "task_name": "tts",
-            "prompt_audio_b64": prompt_audio_b64,
-            "text": text,
-            "prompt_text": prompt_text,
-        }
-
-        # The response from the submission API is the *outer* MPS response
-        initial_response = self._submit_tts_task(submit_payload)
-        logger.info(f"TTS task submission response: {initial_response}")
-
-        if not initial_response.get("success"):
-            return f"错误: {initial_response.get('errorMessage', '任务提交失败')}"
-
-        result_content_str = initial_response.get("resultMap", {}).get("result")
-        if not result_content_str:
-            return "错误: 提交响应中缺少 'result' 字段"
-
-        if isinstance(result_content_str, str):
-            inner_response = json.loads(result_content_str)
-        else:
-            inner_response = result_content_str
-
-        if inner_response.get("success") != "True":
-            return f"错误: {inner_response.get('errMsg', '内部API调用失败')}"
-
-        task_id = inner_response.get("data", {}).get("task_id")
-        if not task_id:
-            return "错误: 未能从响应中获取 task_id"
-
-        logger.info(f"TTS task started with ID: {task_id}")
-        return task_id
+    def tts_start_task(self, text: str, prompt_wav_path: str, prompt_text: str | None = None) -> str:
+        return self.local_infer.start_tts(text=text, prompt_wav_path=prompt_wav_path, prompt_text=prompt_text)
 
     def tts_check_task(self, task_id: str) -> (str, tuple or None):
-        """检查TTS任务状态并返回结果"""
-        poll_response = self._poll_tts_result(task_id)
-
-        if not poll_response.get("success"):
-            return f"错误: {poll_response.get('errorMessage', '轮询失败')}", None
-
-        result_content_str = poll_response.get("resultMap", {}).get("result")
-        if not result_content_str:
-            return "pending", None  # Still pending, no result map yet
-
-        if isinstance(result_content_str, str):
-            inner_response = json.loads(result_content_str)
-        else:
-            inner_response = result_content_str
-
-        if inner_response.get("success") != "True":
-            return f"错误: {inner_response.get('errMsg', '任务处理失败')}", None
-
-        task_status = inner_response.get("data", {}).get("status")
-        if task_status == "pending":
-            return "pending", None
-
-        # Task finished, process final audio
-        output_audio_b64 = inner_response.get("data", {}).get("output_audio_b64")
-        if not output_audio_b64:
-            return "错误: 任务成功但未返回音频数据。", None
-
-        try:
-            decoded_audio_bytes = base64.b64decode(output_audio_b64)
-            rate, audio_data = wavfile.read(io.BytesIO(decoded_audio_bytes))
-            return "done", (rate, audio_data)
-        except Exception as e:
-            logger.error(f"Error decoding final audio for task {task_id}: {e}")
-            return f"错误: 解码音频失败 - {e}", None
+        return self.local_infer.check_tts(task_id)
 
     def asr_start_task(self, audio_path: str) -> str:
-        """提交ASR任务并返回task_id"""
         processed_path = self._preprocess_audio(audio_path)
         if not processed_path:
             return "错误: 音频预处理失败"
-
-        with open(processed_path, "rb") as f:
-            audio_bytes = f.read()
-        audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
-
-        submit_payload = {
-            "task_name": "asr",
-            "audio_b64": audio_b64,
-            "messages": [
-                {
-                    "role": "HUMAN",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "Please recognize the language of this speech and transcribe it. Format: oral, punctuated.",
-                        },
-                        {"type": "audio", "audio": "placeholder"},
-                    ],
-                }
-            ],
-        }
-
-        # 复用通用的异步提交逻辑
-        initial_response = self._submit_tts_task(submit_payload)
-        logger.info(f"ASR task submission response: {initial_response}")
-
-        if not initial_response.get("success"):
-            return f"错误: {initial_response.get('errorMessage', 'ASR 任务提交失败')}"
-
-        result_content_str = initial_response.get("resultMap", {}).get("result")
-        if not result_content_str:
-            return "错误: 提交响应中缺少 'result' 字段"
-
-        if isinstance(result_content_str, str):
-            inner_response = json.loads(result_content_str)
-        else:
-            inner_response = result_content_str
-
-        if inner_response.get("success") != "True":
-            return f"错误: {inner_response.get('errMsg', '内部API调用失败')}"
-
-        task_id = inner_response.get("data", {}).get("task_id")
-        if not task_id:
-            return "错误: 未能从响应中获取 task_id"
-
-        logger.info(f"ASR task started with ID: {task_id}")
-        return task_id
+        return self.local_infer.start_asr(processed_path)
 
     def asr_check_task(self, task_id: str) -> (str, str or None):
-        """检查ASR任务状态并返回结果"""
-        # 复用通用的异步轮询逻辑
-        poll_response = self._poll_tts_result(task_id)
-
-        if not poll_response.get("success"):
-            return f"错误: {poll_response.get('errorMessage', '轮询失败')}", None
-
-        result_content_str = poll_response.get("resultMap", {}).get("result")
-        if not result_content_str:
-            return "pending", None  # 任务仍在处理中，尚未返回结果
-
-        if isinstance(result_content_str, str):
-            inner_response = json.loads(result_content_str)
-        else:
-            inner_response = result_content_str
-
-        if inner_response.get("success") != "True":
-            return f"错误: {inner_response.get('errMsg', '任务处理失败')}", None
-
-        task_status = inner_response.get("data", {}).get("status")
-        if task_status == "pending":
-            return "pending", None
-
-        # 任务完成，处理最终文本结果
-        transcribed_text = inner_response.get("data", {}).get("transcribed_text")
-        if transcribed_text is None:  # Use `is None` to allow empty string results
-            return "错误: 任务成功但未返回识别文本。", None
-
-        # API返回 "Language\tText" 格式, 我们只取文本部分
-        final_text = transcribed_text.split("\t", 1)[-1]
-        return "done", final_text
+        return self.local_infer.check_asr(task_id)
 
     def edit_start_task(self, audio_path: str, instruction_text: str) -> str:
-        """提交Edit任务并返回task_id"""
         processed_path = self._preprocess_audio(audio_path)
         if not processed_path:
             return "错误: 音频预处理失败"
-
-        with open(processed_path, "rb") as f:
-            audio_bytes = f.read()
-        audio_b64 = base64.b64encode(audio_bytes).decode("utf-8")
-
-        messages = [
-            {
-                "role": "HUMAN",
-                "content": [
-                    {"type": "audio", "audio": "placeholder", "target_sample_rate": 16000},
-                    {
-                        "type": "text",
-                        "text": f"<prompt>Please recognize the language of this speech and transcribe it. And {instruction_text}\\n</prompt>",
-                    },
-                ],
-            }
-        ]
-
-        submit_payload = {"task_name": "edit", "audio_b64": audio_b64, "messages": messages}
-
-        # 调用专用的 Edit 任务提交逻辑
-        initial_response = self._submit_edit_task(submit_payload)
-        logger.info(f"Edit task submission response: {initial_response}")
-
-        if not initial_response.get("success"):
-            return f"错误: {initial_response.get('errorMessage', 'Edit 任务提交失败')}"
-
-        result_content_str = initial_response.get("resultMap", {}).get("result")
-        if not result_content_str:
-            return "错误: 提交响应中缺少 'result' 字段"
-
-        if isinstance(result_content_str, str):
-            inner_response = json.loads(result_content_str)
-        else:
-            inner_response = result_content_str
-
-        if inner_response.get("success") != "True":
-            return f"错误: {inner_response.get('errMsg', '内部API调用失败')}"
-
-        task_id = inner_response.get("data", {}).get("task_id")
-        if not task_id:
-            return "错误: 未能从响应中获取 task_id"
-
-        logger.info(f"Edit task started with ID: {task_id}")
-        return task_id
+        return self.local_infer.start_edit(processed_path, instruction_text)
 
     def edit_check_task(self, task_id: str) -> (str, str or None, tuple or None):
-        """检查Edit任务状态并返回结果 (status, text_result, audio_result)"""
-        # 调用专用的 Edit 任务轮询逻辑
-        poll_response = self._poll_edit_result(task_id)
-
-        if not poll_response.get("success"):
-            return "错误", f"轮询失败: {poll_response.get('errorMessage', '未知错误')}", None
-
-        result_content_str = poll_response.get("resultMap", {}).get("result")
-        if not result_content_str:
-            return "pending", "任务处理中...", None
-
-        if isinstance(result_content_str, str):
-            inner_response = json.loads(result_content_str)
-        else:
-            inner_response = result_content_str
-
-        if inner_response.get("success") != "True":
-            return "错误", f"任务处理失败: {inner_response.get('errMsg', '未知错误')}", None
-
-        task_status = inner_response.get("data", {}).get("status")
-        if task_status == "pending":
-            return "pending", "任务处理中...", None
-
-        # 任务完成，解析结果
-        data = inner_response.get("data", {})
-        edited_text = data.get("edited_text", "接口调用成功但未返回文本。")
-        output_audio_b64 = data.get("output_audio_b64")
-
-        if not output_audio_b64:
-            logger.warning(f"Edit task {task_id} did not return audio data.")
-            # 返回空白音频
-            return "done", edited_text, (blank_rate, blank_audio_data)
-
-        try:
-            decoded_audio_bytes = base64.b64decode(output_audio_b64)
-            rate, audio_data = wavfile.read(io.BytesIO(decoded_audio_bytes))
-            return "done", edited_text, (rate, audio_data)
-        except Exception as e:
-            logger.error(f"Error decoding final audio for edit task {task_id}: {e}")
-            return "错误", f"解码音频失败: {e}", None
+        return self.local_infer.check_edit(task_id)
 
     # Instruct Model Methods ===========================================
     def submit_instruct_task(self, payload: dict) -> str:
-        """提交可控TTS任务"""
-        # 处理参考音频 (如果存在且是文件路径)
-        prompt_audio = payload.get("prompt_audio")
-        prompt_wav_b64 = None
+        """提交可控TTS任务（本地推理）"""
+        local_payload = dict(payload)
+        prompt_audio = local_payload.get("prompt_audio")
+        if prompt_audio and os.path.isfile(prompt_audio):
+            processed_path = self._preprocess_audio(prompt_audio)
+            if not processed_path:
+                return "错误: 音频文件处理失败"
+            local_payload["prompt_audio"] = processed_path
 
-        if prompt_audio:
-            # 如果已经是 Base64 字符串（虽然 UI 传递的通常是路径），则保留
-            # 否则尝试作为文件路径读取
-            if os.path.isfile(prompt_audio):
-                processed_path = self._preprocess_audio(prompt_audio)
-                if processed_path:
-                    with open(processed_path, "rb") as f:
-                        prompt_wav_b64 = base64.b64encode(f.read()).decode("utf-8")
-                else:
-                    return "错误: 音频文件处理失败"
-            else:
-                # 假设是 Base64 或无效路径，暂不处理
-                pass
-
-        # 构造 API 参数
-        call_args = {
-            "text": payload.get("text"),
-            "caption": payload.get("caption"),
-            "seed": payload.get("seed"),
-            "prompt_wav_b64": prompt_wav_b64,
-        }
-
-        # 移除 None 值参数 (某些模式下 prompt_wav_b64 可选)
-        call_args = {k: v for k, v in call_args.items() if v is not None}
-
-        response = self._call_webgw_api(
-            call_name="submit_task",
-            call_args=call_args,
-            api_project="260113-ming-uniaudio-instruct",
-        )
-
-        if not response.get("success"):
-            return f"错误: {response.get('errorMessage', '提交失败')}"
-
-        result_content = response.get("resultMap", {}).get("result")
-
-        # 打印日志
-        logger.info(f"Instruct task submission response content: {response}")
-
-        # 解析内部 JSON (Maya 返回的结构)
-        if isinstance(result_content, str):
-            try:
-                result_data = json.loads(result_content)
-            except json.JSONDecodeError:
-                return f"错误: 响应格式无效 - {result_content}"
-        else:
-            result_data = result_content
-
-        # 注意：这里直接返回 data 中的 task_id
-        # Maya 返回格式: { "task_id": "...", "status": "pending" }
-        task_id = result_data.get("task_id")
-        if not task_id:
-            return f"错误: 响应中缺少 task_id - {result_data}"
-
-        logger.info(f"Instruct task started with ID: {task_id}")
-
-        return task_id
+        return self.local_infer.start_instruct(local_payload)
 
     def poll_instruct_task(self, task_id: str) -> (str, tuple or None):
-        """轮询可控TTS任务结果"""
-        response = self._call_webgw_api(
-            call_name="poll_task",
-            call_args={"task_id": task_id},
-            api_project="260113-ming-uniaudio-instruct",
-        )
-
-        if not response.get("success"):
-            return f"错误: {response.get('errorMessage', '轮询请求失败')}", None
-
-        result_content = response.get("resultMap", {}).get("result")
-
-        if isinstance(result_content, str):
-            try:
-                result_data = json.loads(result_content)
-            except json.JSONDecodeError:
-                return f"错误: 响应格式无效", None
-        else:
-            result_data = result_content or {}
-
-        status = result_data.get("status")
-
-        if status == "pending":
-            return "pending", None
-        elif status == "failed":
-            return f"错误: {result_data.get('error_message', '任务执行失败')}", None
-        elif status == "success" or status == "completed":
-            output_audio_b64 = result_data.get("output_audio_b64")
-            if not output_audio_b64:
-                return "错误: 任务成功但未返回音频", None
-            try:
-                decoded_audio = base64.b64decode(output_audio_b64)
-                rate, audio_data = wavfile.read(io.BytesIO(decoded_audio))
-                return "done", (rate, audio_data)
-            except Exception as e:
-                logger.error(f"Failed to decode instruct audio: {e}")
-                return f"错误: 音频解码失败 - {e}", None
-        else:
-            return f"错误: 未知状态 '{status}'", None
-
+        """轮询可控TTS任务结果（本地推理）"""
+        return self.local_infer.check_instruct(task_id)
 
 # Gradio界面构建 =======================================================
 class GradioInterface:
     def __init__(self, speech_service: SpeechService):
         self.service = speech_service
 
-        # 初始化 UniAudio V4 MOE 演示 Tab
-        self.uniaudio_demo_tab = MingOmniTTSDemoTab(
-            webgw_url=self.service.WEB_GW_API_URL,
-            webgw_api_key=self.service.WEB_GW_API_KEY,
-            webgw_app_id=self.service.WEB_GW_APP_ID,
-        )
+        # 初始化 UniAudio 综合演示 Tab（本地推理）
+        self.uniaudio_demo_tab = MingOmniTTSDemoTab(local_service=self.service.local_infer)
 
         self.custom_css = """
             .equal-height-group {
@@ -615,7 +308,20 @@ class GradioInterface:
 
             with gr.Row(variant="panel", elem_id="header-row"):
                 gr.HTML(
-                    f"""<div style="position: relative; width: 100%; display: flex; align-items: center; justify-content: center; padding: 10px 0;"><div style="position: absolute; left: 20px; top: 50%; transform: translateY(-50%);"><img src="{base64_src}" alt="Logo" style="height: 60px;"></div><div style="text-align: center;"><h1 style="margin: 0; font-size: 1.8em;">Ling 系列 Ming-omni-tts 语音模型演示</h1><p style="margin: 5px 0 0 0; font-size: 1.1em; color: #555;">提供一站式语音识别、语音编辑和语音合成能力。 <a href="https://huggingface.co/collections/inclusionAI/ming-v2" target="_blank" style="color: #2b7fff; text-decoration: none;">[Ming-v2 系列]</a></p></div></div>"""
+                    f"""
+                    <div style="position: relative; width: 100%; display: flex; align-items: center; justify-content: center; padding: 14px 18px; border-radius: 10px; background: linear-gradient(135deg, #6a5cff, #4a7dff); color: #ffffff;">
+                        <div style="position: absolute; left: 20px; top: 50%; transform: translateY(-50%);">
+                            <img src="{base64_src}" alt="Logo" style="height: 60px;">
+                        </div>
+                        <div style="text-align: center;">
+                            <h1 style="margin: 0; font-size: 1.8em; color: #ffffff;">Ling 系列 Ming-omni-tts 语音模型演示</h1>
+                            <p style="margin: 8px 0 0 0; font-size: 1em; color: #eef2ff; line-height: 1.6;">
+                                webUI二次开发 by 科哥 | 技术微信：312088415 公众号：科哥玩AI<br/>
+                                承诺永远开源使用 但是需要保留本人版权信息！
+                            </p>
+                        </div>
+                    </div>
+                    """
                 )
 
             with gr.Tabs():
@@ -884,12 +590,13 @@ class GradioInterface:
 
     def tts_start_wrapper(self, text: str, prompt_wav_path: str, prompt_text: str):
         """语音合成任务启动包装器"""
+        prompt_len = len(prompt_text) if prompt_text else 0
         logger.info(
-            f"TTS start wrapper called with text length: {len(text)}, prompt_wav_path: {prompt_wav_path}, prompt_text length: {len(prompt_text)}"
+            f"TTS start wrapper called with text length: {len(text)}, prompt_wav_path: {prompt_wav_path}, prompt_text length: {prompt_len}"
         )
-        if not all([text, prompt_wav_path, prompt_text]):
+        if not text or not prompt_wav_path:
             # outputs: [task_id_state, synthesized_audio, polling_counter]
-            return None, gr.update(label="错误：缺少合成文本、参考音频或参考文本。", value=None), 0
+            return None, gr.update(label="错误：缺少合成文本或参考音频。", value=None), 0
 
         task_id = self.service.tts_start_task(text, prompt_wav_path, prompt_text)
         if task_id.startswith("错误:"):
@@ -988,7 +695,7 @@ class GradioInterface:
 
     # 界面交互函数 =====================================================
     @staticmethod
-    def toggle_continuous(is_checked: bool) -> dict:
+    def toggle_continuous(is_checked: bool):
         """切换连续编辑按钮可见性"""
         return gr.update(visible=is_checked)
 
@@ -1136,4 +843,9 @@ if __name__ == "__main__":
 
     # 创建并启动Gradio界面
     gradio_interface = GradioInterface(speech_service)
-    gradio_interface.demo.queue(default_concurrency_limit=10).launch()
+    gradio_interface.demo.queue(default_concurrency_limit=10).launch(
+        server_name=os.getenv("GRADIO_APP_HOST", "127.0.0.1"),
+        server_port=int(os.getenv("GRADIO_APP_PORT", "7860")),
+        share=os.getenv("GRADIO_SHARE", "false").lower() == "true",
+        show_api=False,
+    )

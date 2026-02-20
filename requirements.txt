@@ -7,3 +7,5 @@ python-dotenv
 watchfiles
 pydub
 pypinyin
+faster-whisper
+opencc-python-reimplemented
