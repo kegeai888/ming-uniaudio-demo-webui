@@ -277,9 +277,8 @@ class GradioInterface:
             """
         self.demo = self._create_interface()
 
-    def play_audio(self, content):
-        # 功能方法：播放音频。输入 gr.Audio
-        logger.info(f"Playing audio from content: {content}")
+    def play_audio(self):
+        # 功能方法：播放音频（前端通过 JS 触发播放器按钮）
         return gr.update(autoplay=True)
 
     def _create_interface(self) -> gr.Blocks:
