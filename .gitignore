@@ -18,3 +18,12 @@ __pycache__/
 
 # Local git worktrees
 .worktrees/
+
+# Local runtime/cache/model artifacts (do not push)
+models/
+gradio_cached_examples/
+temp_audio/
+outputs/
+.agents/
+.claude/
+.ipynb_checkpoints/

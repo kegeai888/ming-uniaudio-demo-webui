@@ -30,6 +30,10 @@ Ling LLM 系列 Ming-omni-tts 音频模型的演示应用。
 
 这是一个基于 Gradio 的 Ming UniAudio 模型演示应用。
 
+## 项目仓库
+
+- GitHub: https://github.com/kegeai888/ming-uniaudio-demo-webui
+
 ## 相关模型 / Related Models
 
 ### ModelScope Models

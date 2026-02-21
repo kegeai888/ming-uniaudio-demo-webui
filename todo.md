@@ -130,3 +130,12 @@
   2) 返回结构字段是否变化
   3) 音频 base64/gzip 解码路径
 - 新增编辑规则时，优先补充规则测试样例，避免回归到“指令混入正文”问题。
+
+---
+
+## 8. 代码托管与发布信息
+
+- GitHub Owner: `kegeai888`
+- GitHub Repo: `ming-uniaudio-demo-webui`
+- 仓库地址：`https://github.com/kegeai888/ming-uniaudio-demo-webui`
+- 推送策略：过滤大文件目录（如 `models/`、运行缓存目录），仅提交代码与文档。
